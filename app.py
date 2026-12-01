@@ -10,20 +10,23 @@ import psycopg2
 import requests
 from flask import Flask, jsonify
 from hexss.env import env
+
 env.reload()
 
 # ---------------- Config ----------------
 HOSTS = [
     '10.87.1.224:2001',
     '10.87.1.225:2001',
+    '10.87.1.53:2001',
+    '10.87.1.204:2001',
 ]
 SUBFOLDERS = ['Passed']
 MIN_YEAR = 2026
-INTERVAL = 60  # วินาที
-DEVICE_PREFIX = 'Genesis_ALPHA_'
+INTERVAL = 60  # seconds
+DEVICE_PREFIX = 'Genesis_'
 API_PORT = 50005
 
-db_params = {
+DB_PARAMS = {
     'dbname': 'test',
     'user': 'postgres',
     'password': os.environ.get('POSTGRES_PASSWORD'),
@@ -34,6 +37,14 @@ db_params = {
 MONTH_RE = re.compile(r'^(\d{2})-(\d{4})$')
 DT_FMT = '%d/%m/%Y %H:%M'
 DT_FMT_SEC = '%d/%m/%Y %H:%M:%S'
+DT_FORMATS = (
+    '%Y/%m/%d %H:%M:%S',
+    '%Y/%m/%d %H:%M',
+    '%Y-%m-%d %H:%M:%S',
+    '%Y-%m-%d %H:%M',
+    '%d/%m/%Y %H:%M:%S',
+    '%d/%m/%Y %H:%M',
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('genesis')
@@ -81,11 +92,9 @@ def load_state(conn):
 
 
 # ---------------- CSV ----------------
-def parse_dt(s):
+def parse_dt(s) -> datetime | None:
     s = s.strip()
-    for fmt in ('%Y/%m/%d %H:%M:%S', '%Y/%m/%d %H:%M',
-                '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M',
-                '%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M'):
+    for fmt in DT_FORMATS:
         try:
             return datetime.strptime(s, fmt)
         except ValueError:
@@ -93,7 +102,14 @@ def parse_dt(s):
     return None
 
 
-def parse_csv(text):
+def find_column(header: list[str], candidates: tuple[str, ...]) -> int:
+    for name in candidates:
+        if name in header:
+            return header.index(name)
+    raise ValueError(f'ไม่พบคอลัมน์ {"/".join(candidates)} header={header[:8]}')
+
+
+def parse_csv(text: str) -> list[tuple[str, str, datetime]]:
     lines = text.splitlines()
     if not lines:
         return []
@@ -102,12 +118,9 @@ def parse_csv(text):
 
     reader = csv.reader(io.StringIO(text), delimiter=delim)
     header = [h.strip() for h in next(reader, [])]
-    try:
-        i_dt = header.index('DateTime')
-        i_sn = header.index('Serial')
-    except ValueError:
-        # raise เพื่อไม่ให้บันทึก size ไฟล์นี้ จะได้ลองใหม่รอบหน้า
-        raise ValueError(f'ไม่พบคอลัมน์ DateTime/Serial header={header[:8]}')
+
+    i_sn = find_column(header, ('Serial',))
+    i_dt = find_column(header, ('DateTime', 'EndTime'))
     i_res = header.index('OK/NG') if 'OK/NG' in header else None
 
     rows = []
@@ -166,16 +179,17 @@ def scan_host(conn, host, state):
                 try:
                     files = list_dir(host, folder)
                 except Exception:
-                    continue  # ไม่มีโฟลเดอร์นี้
+                    continue
 
                 for f in files:
                     if not f['name'].lower().endswith('.csv'):
                         continue
+
                     path = f'{folder}/{f["name"]}'
-                    key = f'{host}|{path}'  # แยกสถานะตามเครื่อง
+                    key = f'{host}|{path}'
                     size = f['size']
                     if state.get(key) == size:
-                        continue  # size ไม่เปลี่ยน
+                        continue
 
                     try:
                         text = read_text(host, path)
@@ -225,7 +239,7 @@ def scan_once(conn):
 
 
 def main(data):
-    conn = psycopg2.connect(**db_params)
+    conn = psycopg2.connect(**DB_PARAMS)
     init_db(conn)
     log.info('เริ่มทำงาน %d เครื่อง ตรวจทุก %d วินาที', len(HOSTS), INTERVAL)
     while True:
@@ -243,7 +257,7 @@ def main(data):
             except Exception:
                 pass
             time.sleep(5)
-            conn = psycopg2.connect(**db_params)
+            conn = psycopg2.connect(**DB_PARAMS)
         except Exception as e:
             log.error('scan ผิดพลาด: %s', e)
 
@@ -256,7 +270,7 @@ app.json.ensure_ascii = False
 
 
 def query_one(sql, params=None):
-    conn = psycopg2.connect(**db_params)
+    conn = psycopg2.connect(**DB_PARAMS)
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)
@@ -266,11 +280,18 @@ def query_one(sql, params=None):
 
 
 def get_pass_datetime(serial):
+    # row = query_one(
+    #     '''SELECT scanned_at
+    #        FROM genesis_records
+    #        WHERE serial = %s
+    #          AND result = 'OK'
+    #        ORDER BY scanned_at DESC LIMIT 1''',
+    #     (serial,))
+    # return row[0] if row else None
     row = query_one(
         '''SELECT scanned_at
            FROM genesis_records
            WHERE serial = %s
-             AND result = 'OK'
            ORDER BY scanned_at DESC LIMIT 1''',
         (serial,))
     return row[0] if row else None
